@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Review a public GitHub pull request and print a structured Markdown report."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.request
+import urllib.error
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+
+@dataclass
+class Diff:
+    title: str
+    description: str
+    files: list[str]
+    patch: str
+
+
+def parse_pr_url(value: str) -> tuple[str, str, int]:
+    match = re.fullmatch(r"https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)/?", value)
+    if not match:
+        raise ValueError("expected https://github.com/owner/repo/pull/123")
+    return match.group(1), match.group(2), int(match.group(3))
+
+
+def fetch_json(url: str) -> dict | list:
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "claude-review-bounty"})
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def load_diff(url: str) -> Diff:
+    owner, repo, number = parse_pr_url(url)
+    base = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
+    metadata = fetch_json(base)
+    files = fetch_json(f"{base}/files?per_page=100")
+    return Diff(
+        title=str(metadata.get("title", "Untitled pull request")),
+        description=str(metadata.get("body") or "No description provided."),
+        files=[str(item.get("filename", "unknown")) for item in files if isinstance(item, dict)],
+        patch="\n".join(str(item.get("patch", "")) for item in files if isinstance(item, dict)),
+    )
+
+
+def review(diff: Diff) -> str:
+    risks: list[str] = []
+    suggestions: list[str] = []
+    lower = diff.patch.lower()
+    if any(word in lower for word in ("password", "token", "secret", "private_key")):
+        risks.append("The diff contains security-sensitive identifiers; verify that no credentials or secrets are committed.")
+    if re.search(r"\b(eval|exec)\s*\(", diff.patch):
+        risks.append("Dynamic code execution is present; validate inputs and justify why it is necessary.")
+    if any(path.endswith((".lock", ".sum")) for path in diff.files) and len(diff.files) == 1:
+        suggestions.append("Confirm that the dependency-only change is intentional and that the lockfile was regenerated with the supported toolchain.")
+    if not diff.files:
+        risks.append("No changed files were returned; the PR may be empty or inaccessible.")
+    if not suggestions:
+        suggestions.append("Add or update focused tests for the changed behavior and run the project's formatter and test suite.")
+    summary = f"This pull request, **{diff.title}**, changes {len(diff.files)} file(s). The review is based on the available patch and metadata."
+    confidence = "High" if diff.files and not risks else "Medium" if diff.files else "Low"
+    def bullets(items: list[str]) -> str:
+        return "\n".join(f"- {item}" for item in items) if items else "- None identified from the available patch."
+    return "\n".join([
+        "## Summary", "", summary, "",
+        "## Identified risks", "", bullets(risks), "",
+        "## Improvement suggestions", "", bullets(suggestions), "",
+        f"## Confidence score: {confidence}", "",
+        f"Files reviewed: {', '.join(diff.files) if diff.files else 'none'}",
+    ])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pr", help="GitHub pull request URL")
+    parser.add_argument("--diff-file", help="Read a unified diff from a local file (test/offline mode)")
+    args = parser.parse_args()
+    if bool(args.pr) == bool(args.diff_file):
+        parser.error("provide exactly one of --pr or --diff-file")
+    try:
+        if args.pr:
+            result = review(load_diff(args.pr))
+        else:
+            with open(args.diff_file, encoding="utf-8") as handle:
+                result = review(Diff("Offline diff", "", [], handle.read()))
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
